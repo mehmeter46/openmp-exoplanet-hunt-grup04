@@ -11,3 +11,10 @@ __pycache__/
 toi.csv
 grup*_tic.txt
 katalog_*.csv
+
+# Kişisel / sistem dosyaları
+.DS_Store
+
+# Geliştirme sırasında üretilen test çıktıları
+kod/*_paralel.csv
+kod/bls_p_*
