@@ -1,21 +1,9 @@
-/* bls_seri.c — TESS ışık eğrilerinde Box Least Squares (BLS) ile geçiş araması.
- * Seri referans sürüm. Kovács, Zucker & Mazeh (2002) yöntemi; faz katlama + binleme.
+/* bls_paralel.c — TESS ışık eğrilerinde BLS geçiş araması, OpenMP sürümü (Grup 04).
+ * Seri referans bls_seri.c ile aynı sonucu üretir. Derlerken -DSTRATEJI=... ile seçilir:
+ *   DIS_STATIC, DIS_DINAMIK, DIS_GUIDED   Z1: yalnız yıldız döngüsü paralel
+ *   DIS_LPT                               İ2: yıldızlar azalan maliyetle, dynamic,1
  *
- * Her yıldız için:
- *   1. Detrend: kayan medyan (pencere W gün) ile normalize, yukarı aykırı noktaları (parlama) at.
- *   2. (isteğe bağlı) Önceden binleme: ardışık noktaları --onbin dakikalık kutularda ortala.
- *   3. BLS: geometrik frekans ızgarası × süre ızgarası × faz (başlangıç kutusu) ızgarası.
- *      Her periyot için en büyük sinyal kalıntısı SR(P) bulunur; SR dizisinin argmax'ı en iyi aday.
- *   4. SDE = (SR_max - ort(SR)) / std(SR) ve aday özellikleri (derinlik, S/N, tek/çift derinlik,
- *      ikincil tutulma derinliği, gözlenen geçiş sayısı).
- *
- * Paralelleştirilecek yerler "TODO(OpenMP)" ile işaretlidir.
- *
- * Derleme : make
- * Çalıştırma:
- *   ./bls_seri -i test.lcb -o adaylar_seri.csv                 (tek koşu, süre yazar)
- *   ./bls_seri -i test.lcb -o adaylar.csv --olc                (bench.h: 1 ısınma + 5 tekrar, CSV'ye kayıt)
- *   ./bls_seri -i test.lcb -o adaylar.csv --ref adaylar_seri.csv   (referansla karşılaştır)
+ * Derleme: make bls_paralel      (tüm stratejiler: make stratejiler)
  */
 #include <math.h>
 #include <stdint.h>
@@ -25,8 +13,16 @@
 #include <omp.h>
 #include "bench.h"
 
+/* Stratejiler */
+#define DIS_STATIC  1
+#define DIS_DINAMIK 2
+#define DIS_GUIDED  3
+#define DIS_LPT     4
+#ifndef STRATEJI
+#define STRATEJI DIS_DINAMIK
+#endif
 #ifndef YONTEM_ADI
-#define YONTEM_ADI "seri"
+#define YONTEM_ADI "dis_dinamik"
 #endif
 
 /* ------------------------------------------------------------------ veri yapıları */
@@ -333,13 +329,50 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
 /* ------------------------------------------------------------------ tüm paket */
 typedef struct { const Yildiz *y; int m; const Ayar *a; Aday *c; } Is;
 
+/* LPT [İ2]: maliyet ~ n × taban (nokta × periyot sayısı), azalan sıra; eşitlikte küçük indeks. */
+typedef struct { double maliyet; int k; } Sira;
+static int cmp_sira(const void *a, const void *b)
+{
+    const Sira *x = a, *y = b;
+    if (x->maliyet != y->maliyet) return x->maliyet < y->maliyet ? 1 : -1;
+    return (x->k > y->k) - (x->k < y->k);
+}
+static inline Sira *lpt_sirala(const Is *is)
+{
+    Sira *s = malloc((size_t)is->m * sizeof *s);
+    for (int k = 0; k < is->m; k++) {
+        const Yildiz *y = &is->y[k];
+        s[k] = (Sira){ y->n * (y->t[y->n - 1] - y->t[0]), k };
+    }
+    qsort(s, (size_t)is->m, sizeof *s, cmp_sira);
+    return s;
+}
+
 static void hepsini_isle(void *arg)
 {
-    Is *is = arg;
-    /* TODO(OpenMP) [dış paralellik]: yıldız döngüsü. Yıldızların nokta sayısı 1.000 ile 55.000
-     * arasında değişir ve maliyet ~ n × periyot sayısıdır: hangi schedule? */
-    for (int k = 0; k < is->m; k++)
-        yildiz_ara(&is->y[k], is->a, &is->c[k]);
+    const Is *is = arg;
+    const int m = is->m;
+
+#if STRATEJI == DIS_STATIC || STRATEJI == DIS_DINAMIK || STRATEJI == DIS_GUIDED
+#if STRATEJI == DIS_STATIC
+    #pragma omp parallel for schedule(static)
+#elif STRATEJI == DIS_DINAMIK
+    #pragma omp parallel for schedule(dynamic, 1)
+#else
+    #pragma omp parallel for schedule(guided)
+#endif
+    for (int k = 0; k < m; k++) yildiz_ara(&is->y[k], is->a, &is->c[k]);
+
+#elif STRATEJI == DIS_LPT
+    Sira *s = lpt_sirala(is);
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int q = 0; q < m; q++)
+        yildiz_ara(&is->y[s[q].k], is->a, &is->c[s[q].k]);
+    free(s);
+
+#else
+#error "Bilinmeyen STRATEJI"
+#endif
 }
 
 /* ------------------------------------------------------------------ çıktı ve karşılaştırma */

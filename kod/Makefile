@@ -10,8 +10,16 @@ all: bls_seri bls_paralel
 bls_seri: bls_seri.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
 
+# ---------------------------------------------------------------- paralel sürüm (Grup 04)
 bls_paralel: bls_paralel.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
+
+# Karşılaştırılan stratejiler. bls_p_<ad>
+STRATEJILER := dis_static dis_dinamik dis_guided dis_lpt
+stratejiler: $(addprefix bls_p_,$(STRATEJILER))
+
+bls_p_%: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -I$(BENCH) -DHIZLI=0 -DSTRATEJI=$(shell echo $* | tr a-z A-Z) -DYONTEM_ADI='"$*"' -o $@ $< -lm
 
 # ---------------------------------------------------------------- sentetik girdiler
 # Depoya konmaz; her makinede aynı tohumla aynı dosya üretilir.
@@ -40,9 +48,9 @@ dogrula: bls_seri kucuk.lcb
 	$(PY) degerlendir.py --aday kucuk_seri.csv --gercek kucuk_gercek.csv
 
 clean:
-	rm -f bls_seri *.o
+	rm -f bls_seri bls_paralel bls_p_* *.o
 
 temizle: clean
 	rm -f *.lcb *_gercek.csv *_toi.csv *_seri.csv
 
-.PHONY: all veri ref dogrula clean temizle
+.PHONY: all stratejiler veri ref dogrula clean temizle
