@@ -6,6 +6,8 @@
  *   DIS_LPT                               İ2: yıldızlar azalan maliyetle, dynamic,1
  *   IC                                    Z2: yalnız periyot döngüsü paralel
  *   IC_DETREND                            İ4: IC + detrend ve spektrum düzeltme de paralel
+ *   ICICE                                 Z4 seçeneği: iki düzeyli parallel for (sabit bölüşüm)
+ *   GOREV                                 Z4 kararı: LPT'li dış döngü + yıldız içinde taskloop (varsayılan)
  * -DHIZLI=0 seri koddaki çekirdeği, -DHIZLI=1 (varsayılan) simd'li çekirdeği (İ1) kullanır.
  *
  * Derleme: make bls_paralel      (tüm stratejiler: make stratejiler)
@@ -25,14 +27,16 @@
 #define DIS_LPT     4
 #define IC          5
 #define IC_DETREND  6
+#define ICICE       7
+#define GOREV       8
 #ifndef STRATEJI
-#define STRATEJI IC_DETREND
+#define STRATEJI GOREV
 #endif
 #ifndef HIZLI
 #define HIZLI 1
 #endif
 #ifndef YONTEM_ADI
-#define YONTEM_ADI "ic_detrend_simd"
+#define YONTEM_ADI "gorev_simd"
 #endif
 #ifndef CHUNK
 #define CHUNK 32                /* periyot döngüsünde bir parça (Z2) */
@@ -126,10 +130,15 @@ static double secim_d(double *a, int n, int k)   /* secim()'in double sürümü 
 }
 
 /* Bir yıldızın iç döngülerinin nasıl koşacağı */
-typedef enum { K_SERI, K_FOR } Kip;
+typedef enum { K_SERI, K_FOR, K_GOREV } Kip;
 
-/* 0..nblok-1 bloklarını seçilen kipte çalıştırır. İki kip de aynı blok fonksiyonunu çağırır;
- * bloklar birbirinden bağımsızdır, sonuç kipten etkilenmez. */
+/* 0..nblok-1 bloklarını seçilen kipte çalıştırır. Üç kip de aynı blok fonksiyonunu çağırır;
+ * bloklar birbirinden bağımsızdır, sonuç kipten etkilenmez.
+ *
+ * K_GOREV: her blok için ayrı görev açılmaz. libgomp, kuyruktaki görev sayısı 64 * p'yi aşacaksa
+ * taskloop'un bütün görevlerini üreten thread'de seri çalıştırır (G3'te ~400 parça, p = 4'te sınır
+ * 256: ilk sürüm hiç hızlanmadı). Bunun yerine p yardımcı görev açılır; her yardımcı, ortak
+ * sayaçtan sıradaki bloğu çeker. Boşta kalan thread kuyruktan bir yardımcı alarak yıldıza katılır. */
 typedef void (*BlokFn)(void *veri, int blok, void *ozel);
 static void blok_kos(Kip kip, int nblok, BlokFn fn, void *veri,
                      void *(*ac)(const void *), void (*kapat)(void *))
@@ -141,6 +150,22 @@ static void blok_kos(Kip kip, int nblok, BlokFn fn, void *veri,
             #pragma omp for schedule(dynamic, 1)
             for (int b = 0; b < nblok; b++) fn(veri, b, ozel);
             if (kapat) kapat(ozel);
+        }
+    } else if (kip == K_GOREV) {
+        int sayac = 0;
+        const int p = omp_get_num_threads(), nyardimci = p < nblok ? p : nblok;
+        #pragma omp taskloop grainsize(1) shared(sayac) firstprivate(fn, veri, nblok, ac, kapat)
+        for (int y = 0; y < nyardimci; y++) {
+            void *ozel = NULL;
+            for (;;) {
+                int b;
+                #pragma omp atomic capture
+                b = sayac++;
+                if (b >= nblok) break;
+                if (ac && !ozel) ozel = ac(veri);
+                fn(veri, b, ozel);
+            }
+            if (ozel) kapat(ozel);
         }
     } else {
         void *ozel = ac ? ac(veri) : NULL;
@@ -521,6 +546,8 @@ static EnIyi spektrum_ozeti(const double *srd, int nf, Kip kip, double *top, dou
             en = en_iyi(en, (EnIyi){ srd[k], k });
         }
     } else {
+        /* ~17.000 elemanlık bu döngü mikrosaniyeler sürer; görev açmak döngünün kendisinden
+         * pahalı olduğu için görevli stratejide de yıldızın kendi görevi içinde koşar. */
         for (int k = 0; k < nf; k++) {
             t1 += srd[k]; t2 += srd[k] * srd[k];
             en = en_iyi(en, (EnIyi){ srd[k], k });
@@ -642,6 +669,35 @@ static void hepsini_isle(void *arg)
     for (int k = 0; k < m; k++)
         yildiz_ara(&is->y[k], is->a, &is->c[k], K_FOR, STRATEJI == IC ? K_SERI : K_FOR);
 
+#elif STRATEJI == ICICE
+    /* Thread'ler baştan bölünür: p_dis yıldız aynı anda, her birine p / p_dis thread.
+     * p_dis * p_ic <= p olduğu için aşırı abonelik oluşmaz, ama bölüşüm sabittir. */
+    const int p = omp_get_max_threads();
+    int p_dis = (p + 1) / 2;
+    if (p_dis > m) p_dis = m;
+    const int p_ic = p / p_dis;
+    const int eski = omp_get_max_active_levels();
+    omp_set_max_active_levels(2);
+    Sira *s = lpt_sirala(is);
+    #pragma omp parallel num_threads(p_dis)
+    {
+        omp_set_num_threads(p_ic);                 /* yalnız bu thread'in iç bölgelerini etkiler */
+        #pragma omp for schedule(dynamic, 1)
+        for (int q = 0; q < m; q++)
+            yildiz_ara(&is->y[s[q].k], is->a, &is->c[s[q].k], K_FOR, K_FOR);
+    }
+    free(s);
+    omp_set_max_active_levels(eski);
+
+#elif STRATEJI == GOREV
+    /* [Z4] Yıldızlar LPT sırasıyla dağıtılır; her yıldızın içi taskloop'tur (blok_kos). Yıldızı
+     * kalmayan thread, bölge sonundaki örtük bariyerde beklerken süren yıldızların yardımcı
+     * görevlerini çalıştırır. Tek takım vardır, aşırı abonelik oluşmaz. */
+    Sira *s = lpt_sirala(is);
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int q = 0; q < m; q++)
+        yildiz_ara(&is->y[s[q].k], is->a, &is->c[s[q].k], K_GOREV, K_GOREV);
+    free(s);
 #else
 #error "Bilinmeyen STRATEJI"
 #endif

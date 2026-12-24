@@ -15,7 +15,7 @@ bls_paralel: bls_paralel.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
 
 # Karşılaştırılan stratejiler. bls_p_<ad>: seri çekirdekle; bls_p_<ad>_simd: İ1 çekirdeğiyle.
-STRATEJILER := dis_static dis_dinamik dis_guided dis_lpt ic ic_detrend
+STRATEJILER := dis_static dis_dinamik dis_guided dis_lpt ic ic_detrend icice gorev
 stratejiler: $(addprefix bls_p_,$(STRATEJILER)) $(addsuffix _simd,$(addprefix bls_p_,$(STRATEJILER)))
 
 bls_p_%_simd: bls_paralel.c $(BENCH)/bench.h
