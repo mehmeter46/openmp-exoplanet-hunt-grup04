@@ -6,7 +6,7 @@
  *   DIS_LPT                               İ2: yıldızlar azalan maliyetle, dynamic,1
  *   IC                                    Z2: yalnız periyot döngüsü paralel
  *   IC_DETREND                            İ4: IC + detrend ve spektrum düzeltme de paralel
- * -DHIZLI=0 seri koddaki medyanı, -DHIZLI=1 (varsayılan) sıralı pencereli medyanı kullanır.
+ * -DHIZLI=0 seri koddaki çekirdeği, -DHIZLI=1 (varsayılan) simd'li çekirdeği (İ1) kullanır.
  *
  * Derleme: make bls_paralel      (tüm stratejiler: make stratejiler)
  */
@@ -32,7 +32,7 @@
 #define HIZLI 1
 #endif
 #ifndef YONTEM_ADI
-#define YONTEM_ADI "ic_detrend"
+#define YONTEM_ADI "ic_detrend_simd"
 #endif
 #ifndef CHUNK
 #define CHUNK 32                /* periyot döngüsünde bir parça (Z2) */
@@ -265,8 +265,9 @@ static Tampon tampon_ac(int nkutu)
 }
 static void tampon_kapat(Tampon *t) { free(t->S); free(t->C); }
 
-/* Detrend edilmiş eğri. dt[i] = tt[i] - tt[0]. */
-typedef struct { const double *dt; const float *x; int m; } Egri;
+/* Detrend edilmiş eğri. dt[i] = tt[i] - tt[0]. X[i] = x[0] + ... + x[i-1]; yalnız önek toplamları
+ * kesinse dolu, değilse NULL. */
+typedef struct { const double *dt; const float *x; const double *X; int m; } Egri;
 
 /* Frekans ızgarası: f_k = fmin * (1 + eps)^k, eps = kutu / (2 T). Faz kayması tüm taban
  * boyunca yarım kutuyu geçmez. Her f_k doğrudan k'dan hesaplanır (bağımlılık yok). */
@@ -278,6 +279,29 @@ static int izgara(const Ayar *a, double taban, double *fmin, double *lnadim)
     return (int)floor(log((1.0 / a->pmin) / *fmin) / *lnadim) + 1;
 }
 
+/* x'lerin tüm kısmi toplamları double'da yuvarlamasız mı? Her x bir float'tır, yani 2^e'nin tam
+ * katıdır; en küçük e bulunur. 2^e'nin katları, mutlak değer 2^(53+e)'yi aşmadıkça double'da
+ * yuvarlamasız toplanır. Herhangi bir alt kümenin toplamı en çok max(artılar, eksiler) kadardır;
+ * halka sarması buna en çok bir tam toplam (|artılar - eksiler|) ekler.
+ * Koşul sağlanıyorsa toplama sırası sonucu değiştirmez ve X[i1] - X[i0], noktaları seri koddaki
+ * gibi tek tek toplamayla bit düzeyinde aynıdır. Sağlanmıyorsa noktalar tek tek toplanır. */
+static int toplam_kesin(const float *x, int m)
+{
+    int en_kucuk = 1000;
+    double arti = 0.0, eksi = 0.0;
+    for (int i = 0; i < m; i++) {
+        if (x[i] == 0.0f) continue;
+        int e;
+        int32_t tam = (int32_t)ldexpf(frexpf(fabsf(x[i]), &e), 24);    /* 24 bitlik mantis */
+        e += __builtin_ctz((unsigned)tam) - 24;
+        if (e < en_kucuk) en_kucuk = e;
+        if (x[i] > 0) arti += x[i]; else eksi -= x[i];
+    }
+    double sinir = fmax(arti, eksi) + fabs(arti - eksi);
+    return 1.001 * sinir < ldexp(1.0, 53 + en_kucuk);
+}
+
+#define KATLA_BLOK 1024
 /* Tek periyot için BLS: en iyi güç (s^2 / (r (N - r))), başlangıç kutusu ve süre indeksi. */
 static double bls_periyot(const Egri *g, double P, const Ayar *a,
                           Tampon *tb, int *j_en, int *d_en, double *s_en, double *r_en)
@@ -292,6 +316,42 @@ static double bls_periyot(const Egri *g, double P, const Ayar *a,
     memset(S, 0, (size_t)(nb + kmax + 1) * sizeof(double));
     memset(C, 0, (size_t)(nb + kmax + 1) * sizeof(double));
 
+#if HIZLI
+    /* [İ1] Noktalar KATLA_BLOK'luk bloklar hâlinde işlenir; ara diziler L1 önbellekte kalır. */
+    for (int i0 = 0; i0 < m; i0 += KATLA_BLOK) {
+        const int w = m - i0 < KATLA_BLOK ? m - i0 : KATLA_BLOK;
+        const double *restrict v = dt + i0;
+        int32_t kutu[KATLA_BLOK];
+        /* Birinci döngü: kutu indeksi, vektörleşir. u >= 0 olduğundan floor(u) = (double)(int)u;
+         * GCC floor'u -O3'te bu döngüde vektörleştirmediği için tam sayıya kesme kullanılır. */
+        #pragma omp simd
+        for (int i = 0; i < w; i++) {
+            double u = v[i] * f;
+            u -= (double)(int)u;
+            int b = (int)(u * nbf);
+            kutu[i] = b >= nb ? nb - 1 : b;
+        }
+        /* İkinci döngü: saçılımlı toplama. Aynı kutuya art arda yazıldığı için vektörleşmez. */
+        if (g->X) {
+            /* Zaman sıralı olduğundan ardışık noktalar aynı kutuya düşer (2 dk kadansta ~7).
+             * Kutunun değiştiği yerler dallanmasız bulunur; her öbek, önek toplamı farkıyla
+             * tek seferde eklenir. */
+            const double *X = g->X + i0;
+            int32_t sinir[KATLA_BLOK + 1];
+            int ns = 0;
+            for (int i = 1; i < w; i++) { sinir[ns] = i; ns += kutu[i] != kutu[i - 1]; }
+            sinir[ns++] = w;
+            for (int q = 0, bas = 0; q < ns; q++) {
+                int son = sinir[q], b = kutu[bas];
+                S[b + 1] += X[son] - X[bas];
+                C[b + 1] += (double)(son - bas);
+                bas = son;
+            }
+        } else {
+            for (int i = 0; i < w; i++) { S[kutu[i] + 1] += x[i0 + i]; C[kutu[i] + 1] += 1.0; }
+        }
+    }
+#else
     for (int i = 0; i < m; i++) {
         double u = dt[i] * f;
         u -= floor(u);
@@ -300,6 +360,7 @@ static double bls_periyot(const Egri *g, double P, const Ayar *a,
         S[b + 1] += x[i];
         C[b + 1] += 1.0;
     }
+#endif
     /* Halka sarması için ilk kmax kutuyu sona kopyala, sonra önek toplamı al. */
     for (int b = 0; b < kmax; b++) { S[nb + 1 + b] = S[1 + b]; C[nb + 1 + b] = C[1 + b]; }
     for (int b = 1; b <= nb + kmax; b++) { S[b] += S[b - 1]; C[b] += C[b - 1]; }
@@ -310,11 +371,29 @@ static double bls_periyot(const Egri *g, double P, const Ayar *a,
     for (int d = 0; d < a->nsure; d++) {
         int k = a->kutu_sure[d];
         if (k > a->qmax * nb) break;
-        for (int j = 0; j < nb; j++) {
-            double s = S[j + k] - S[j], r = C[j + k] - C[j];
-            if (s < 0.0 && r >= 3.0 && r < N) {
-                double q = r * (N - r);              /* bölme yalnız iyileşmede */
-                if (s * s > en * q) { en = s * s / q; *j_en = j; *d_en = d; *s_en = s; *r_en = r; }
+#if HIZLI
+        /* [İ1] 64'lük blokta "eldeki en iyiyi geçen var mı?" dallanmasız ve vektörel sorulur.
+         * Çoğu blokta yoktur. Varsa yalnız o blok seri kodun döngüsüyle taranır; bu nedenle
+         * bulunan en iyi değer ve eşitlikte seçilen j seri sürümle aynıdır. */
+        for (int j0 = 0; j0 < nb; j0 += 64) {
+            const int j1 = j0 + 64 < nb ? j0 + 64 : nb;
+            int var = 0;
+            #pragma omp simd reduction(|:var)
+            for (int j = j0; j < j1; j++) {
+                double s = S[j + k] - S[j], r = C[j + k] - C[j];
+                var |= (s < 0.0) & (r >= 3.0) & (r < N) & (s * s > en * (r * (N - r)));
+            }
+            if (!var) continue;
+#else
+        {
+            const int j0 = 0, j1 = nb;
+#endif
+            for (int j = j0; j < j1; j++) {
+                double s = S[j + k] - S[j], r = C[j + k] - C[j];
+                if (s < 0.0 && r >= 3.0 && r < N) {
+                    double q = r * (N - r);              /* bölme yalnız iyileşmede */
+                    if (s * s > en * q) { en = s * s / q; *j_en = j; *d_en = d; *s_en = s; *r_en = r; }
+                }
             }
         }
     }
@@ -378,9 +457,10 @@ static void *periyot_ac(const void *arg)
     c->kopya = NULL;
     if (p->kopyala) {
         const size_t m = (size_t)p->g->m;
-        double *dt = c->kopya = hizali(2 * m * sizeof(double));      /* dt, x */
+        double *dt = c->kopya = hizali((3 * m + 1) * sizeof(double));      /* dt, X, x */
         c->g.dt = memcpy(dt, p->g->dt, m * sizeof(double));
-        c->g.x = memcpy(dt + m, p->g->x, m * sizeof(float));
+        if (p->g->X) c->g.X = memcpy(dt + m, p->g->X, (m + 1) * sizeof(double));
+        c->g.x = memcpy(dt + 2 * m + 1, p->g->x, m * sizeof(float));
     }
     return c;
 }
@@ -420,8 +500,38 @@ static void medyan_blok(void *arg, int blok, void *ozel)
     }
 }
 
+/* argmax indirgemesi [Z3]: (değer, indeks) çifti. Eşit değerde küçük indeks kazanır; bu kural
+ * olmadan sonuç, parçaların birleşme sırasına bağlı kalırdı. */
+typedef struct { double deger; int k; } EnIyi;
+static inline EnIyi en_iyi(EnIyi a, EnIyi b)
+{
+    return (b.deger > a.deger || (b.deger == a.deger && b.k < a.k)) ? b : a;
+}
+#pragma omp declare reduction(argmaks : EnIyi : omp_out = en_iyi(omp_out, omp_in)) \
+    initializer(omp_priv = (EnIyi){ -HUGE_VAL, INT32_MAX })
+
+static EnIyi spektrum_ozeti(const double *srd, int nf, Kip kip, double *top, double *top2)
+{
+    double t1 = 0.0, t2 = 0.0;
+    EnIyi en = { -HUGE_VAL, INT32_MAX };
+    if (kip == K_FOR) {
+        #pragma omp parallel for schedule(static) reduction(+ : t1, t2) reduction(argmaks : en)
+        for (int k = 0; k < nf; k++) {
+            t1 += srd[k]; t2 += srd[k] * srd[k];
+            en = en_iyi(en, (EnIyi){ srd[k], k });
+        }
+    } else {
+        for (int k = 0; k < nf; k++) {
+            t1 += srd[k]; t2 += srd[k] * srd[k];
+            en = en_iyi(en, (EnIyi){ srd[k], k });
+        }
+    }
+    *top = t1; *top2 = t2;
+    return en;
+}
+
 /* Tek yıldızın tüm işi: detrend + BLS + aday özellikleri.
- * kip: periyot döngüsü; kip_yan: detrend ve spektrum medyanları [İ4]. */
+ * kip: periyot döngüsü ve indirgeme; kip_yan: detrend ve spektrum medyanları [İ4]. */
 static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Kip kip, Kip kip_yan)
 {
     double *tt = malloc((size_t)y->n * sizeof(double));
@@ -432,9 +542,17 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Kip kip, Kip kip
     memset(c, 0, sizeof *c);
     c->tic = y->tic; c->sektor = y->sektor; c->n = y->n; c->n_kullanilan = m;
 
+    /* Öbekleme ancak kutu başına ortalama 2'den çok nokta varsa kazandırır; 10 ve 30 dk kadanslı
+     * eğrilerde neredeyse her nokta ayrı kutudadır ve doğrudan toplama daha hızlıdır. */
+    double *X = NULL;
+    if (HIZLI && m > 2.0 * (tt[m - 1] - tt[0]) / a->kutu_gun && toplam_kesin(x, m)) {
+        X = malloc((size_t)(m + 1) * sizeof(double));
+        X[0] = 0.0;
+        for (int i = 0; i < m; i++) X[i + 1] = X[i] + x[i];
+    }
     double *dt = malloc((size_t)m * sizeof(double));
     for (int i = 0; i < m; i++) dt[i] = tt[i] - tt[0];
-    const Egri g = { dt, x, m };
+    const Egri g = { dt, x, X, m };
 
     PeriyotIs p = { .g = &g, .a = a, .kopyala = kip != K_SERI };
     double taban = tt[m - 1] - tt[0];
@@ -454,13 +572,8 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Kip kip, Kip kip
         srd[k] = sr[k] - (q + 1 < na ? (1.0 - w) * med[q] + w * med[q + 1] : med[q]);
     }
 
-    /* TODO(OpenMP) [Z3]: reduction(+) ve declare reduction ile argmax. */
-    int k_en = 0;
-    double top = 0.0, top2 = 0.0;
-    for (int k = 0; k < nf; k++) {
-        top += srd[k]; top2 += srd[k] * srd[k];
-        if (srd[k] > srd[k_en]) k_en = k;
-    }
+    double top, top2;
+    const int k_en = spektrum_ozeti(srd, nf, kip, &top, &top2).k;
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
     double P = 1.0 / (p.fmin * exp(k_en * p.lnadim));
@@ -478,7 +591,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Kip kip, Kip kip
     c->n_periyot = nf;
     ozellikler(tt, x, m, c);
 
-    free(med); free(sr); free(srd); free(dt); free(tt); free(x);
+    free(med); free(sr); free(srd); free(X); free(dt); free(tt); free(x);
 }
 
 /* ------------------------------------------------------------------ tüm paket */
