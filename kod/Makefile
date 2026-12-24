@@ -15,7 +15,7 @@ bls_paralel: bls_paralel.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
 
 # Karşılaştırılan stratejiler. bls_p_<ad>
-STRATEJILER := dis_static dis_dinamik dis_guided dis_lpt
+STRATEJILER := dis_static dis_dinamik dis_guided dis_lpt ic ic_detrend
 stratejiler: $(addprefix bls_p_,$(STRATEJILER))
 
 bls_p_%: bls_paralel.c $(BENCH)/bench.h

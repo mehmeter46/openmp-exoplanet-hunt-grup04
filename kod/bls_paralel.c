@@ -1,7 +1,12 @@
 /* bls_paralel.c — TESS ışık eğrilerinde BLS geçiş araması, OpenMP sürümü (Grup 04).
- * Seri referans bls_seri.c ile aynı sonucu üretir. Derlerken -DSTRATEJI=... ile seçilir:
+ * Seri referans bls_seri.c ile aynı sonucu (aynı SR spektrumunu, bit düzeyinde) üretir.
+ *
+ * Tek kaynak, birden çok strateji. Derlerken -DSTRATEJI=... ile seçilir:
  *   DIS_STATIC, DIS_DINAMIK, DIS_GUIDED   Z1: yalnız yıldız döngüsü paralel
  *   DIS_LPT                               İ2: yıldızlar azalan maliyetle, dynamic,1
+ *   IC                                    Z2: yalnız periyot döngüsü paralel
+ *   IC_DETREND                            İ4: IC + detrend ve spektrum düzeltme de paralel
+ * -DHIZLI=0 seri koddaki medyanı, -DHIZLI=1 (varsayılan) sıralı pencereli medyanı kullanır.
  *
  * Derleme: make bls_paralel      (tüm stratejiler: make stratejiler)
  */
@@ -18,11 +23,19 @@
 #define DIS_DINAMIK 2
 #define DIS_GUIDED  3
 #define DIS_LPT     4
+#define IC          5
+#define IC_DETREND  6
 #ifndef STRATEJI
-#define STRATEJI DIS_DINAMIK
+#define STRATEJI IC_DETREND
+#endif
+#ifndef HIZLI
+#define HIZLI 1
 #endif
 #ifndef YONTEM_ADI
-#define YONTEM_ADI "dis_dinamik"
+#define YONTEM_ADI "ic_detrend"
+#endif
+#ifndef CHUNK
+#define CHUNK 32                /* periyot döngüsünde bir parça (Z2) */
 #endif
 
 /* ------------------------------------------------------------------ veri yapıları */
@@ -112,23 +125,103 @@ static double secim_d(double *a, int n, int k)   /* secim()'in double sürümü 
     return a[k];
 }
 
-/* Kayan medyanla normalize eder, parlamaları atar, ortalamayı sıfırlar.
- * Çıktı: tt[], x[] (en çok n eleman), dönüş: kalan nokta sayısı. */
-static int detrend(const Yildiz *y, double W, double *tt, float *x)
+/* Bir yıldızın iç döngülerinin nasıl koşacağı */
+typedef enum { K_SERI, K_FOR } Kip;
+
+/* 0..nblok-1 bloklarını seçilen kipte çalıştırır. İki kip de aynı blok fonksiyonunu çağırır;
+ * bloklar birbirinden bağımsızdır, sonuç kipten etkilenmez. */
+typedef void (*BlokFn)(void *veri, int blok, void *ozel);
+static void blok_kos(Kip kip, int nblok, BlokFn fn, void *veri,
+                     void *(*ac)(const void *), void (*kapat)(void *))
 {
-    int n = y->n, lo = 0, hi = 0, m = 0;
-    float *tampon = malloc((size_t)n * sizeof(float));
-    /* TODO(OpenMP) [İ4]: her noktanın medyanı bağımsızdır. Sıkıştırma (m++) ve iki işaretçi
-     * (lo, hi) döngüyü sıralı yapar: önce x[i]'yi paralel hesaplayıp sonra sıkıştırın. */
-    for (int i = 0; i < n; i++) {
-        while (y->t[lo] < y->t[i] - 0.5 * W) lo++;
-        while (hi < n && y->t[hi] <= y->t[i] + 0.5 * W) hi++;
-        int w = hi - lo;
-        memcpy(tampon, y->f + lo, (size_t)w * sizeof(float));
-        float med = secim(tampon, w, w / 2);
-        float v = y->f[i] / med - 1.0f;
-        if (isfinite(v)) { tt[m] = y->t[i]; x[m] = v; m++; }
+    if (kip == K_FOR) {
+        #pragma omp parallel
+        {
+            void *ozel = ac ? ac(veri) : NULL;         /* paralel bölgenin içinde: thread'e özel */
+            #pragma omp for schedule(dynamic, 1)
+            for (int b = 0; b < nblok; b++) fn(veri, b, ozel);
+            if (kapat) kapat(ozel);
+        }
+    } else {
+        void *ozel = ac ? ac(veri) : NULL;
+        for (int b = 0; b < nblok; b++) fn(veri, b, ozel);
+        if (kapat) kapat(ozel);
     }
+}
+
+/* ------------------------------------------------------------------ detrend [İ4] */
+#define DETREND_BLOK 1024
+typedef struct { const Yildiz *y; double W; float *v; } DetrendIs;
+
+#if HIZLI
+/* Sıralı dizide v'den küçük eleman sayısı (ikili arama). */
+static int alt_sinir(const float *a, int n, float v)
+{
+    int lo = 0;
+    while (n > 0) { int h = n / 2; if (a[lo + h] < v) { lo += h + 1; n -= h + 1; } else n = h; }
+    return lo;
+}
+static int cmp_float(const void *a, const void *b)
+{
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+#endif
+
+/* v[i] = f[i] / medyan(pencere) - 1. Her blok kendi [lo, hi) penceresini kurar; böylece seri
+ * koddaki iki işaretçinin döngüler arası bağımlılığı blok sınırında kesilir. */
+static void detrend_blok(void *arg, int blok, void *ozel)
+{
+    (void)ozel;
+    const DetrendIs *d = arg;
+    const double *t = d->y->t;
+    const float *f = d->y->f;
+    const int n = d->y->n, i0 = blok * DETREND_BLOK;
+    const int i1 = i0 + DETREND_BLOK < n ? i0 + DETREND_BLOK : n;
+    float *w = malloc((size_t)(n + 1) * sizeof(float));
+    int lo = 0, hi;
+    while (t[lo] < t[i0] - 0.5 * d->W) lo++;
+    hi = lo;
+#if HIZLI
+    /* Pencere sıralı tutulur: giren nokta araya eklenir, çıkan nokta silinir. Medyan w[boy/2]
+     * olarak okunur ve seri koddaki seçimle (secim) aynı elemandır. */
+    int boy = 0;
+    while (hi < n && t[hi] <= t[i0] + 0.5 * d->W) w[boy++] = f[hi++];
+    qsort(w, (size_t)boy, sizeof(float), cmp_float);
+    for (int i = i0; i < i1; i++) {
+        while (hi < n && t[hi] <= t[i] + 0.5 * d->W) {
+            int q = alt_sinir(w, boy, f[hi]);
+            memmove(w + q + 1, w + q, (size_t)(boy - q) * sizeof(float));
+            w[q] = f[hi++]; boy++;
+        }
+        while (t[lo] < t[i] - 0.5 * d->W) {
+            int q = alt_sinir(w, boy, f[lo++]);
+            memmove(w + q, w + q + 1, (size_t)(boy - q - 1) * sizeof(float));
+            boy--;
+        }
+        d->v[i] = f[i] / w[boy / 2] - 1.0f;
+    }
+#else
+    for (int i = i0; i < i1; i++) {
+        while (t[lo] < t[i] - 0.5 * d->W) lo++;
+        while (hi < n && t[hi] <= t[i] + 0.5 * d->W) hi++;
+        memcpy(w, f + lo, (size_t)(hi - lo) * sizeof(float));
+        d->v[i] = f[i] / secim(w, hi - lo, (hi - lo) / 2) - 1.0f;
+    }
+#endif
+    free(w);
+}
+
+/* Kayan medyanla normalize eder, parlamaları atar, ortalamayı sıfırlar. Medyanlar bloklar
+ * hâlinde hesaplanır; sıkıştırma (m++, k++) sıralıdır ve O(n)'dir. */
+static int detrend(const Yildiz *y, double W, double *tt, float *x, Kip kip)
+{
+    int n = y->n, m = 0;
+    float *tampon = malloc((size_t)n * sizeof(float));
+    DetrendIs d = { y, W, tampon };
+    blok_kos(kip, (n - 1) / DETREND_BLOK + 1, detrend_blok, &d, NULL, NULL);
+    for (int i = 0; i < n; i++)
+        if (isfinite(tampon[i])) { tt[m] = y->t[i]; x[m] = tampon[i]; m++; }
     /* Yukarı yönlü aykırı değerler (parlama): 4 × 1,4826 × MAD üstü atılır. */
     for (int i = 0; i < m; i++) tampon[i] = fabsf(x[i]);
     float sig = 1.4826f * secim(tampon, m, m / 2);
@@ -156,7 +249,24 @@ static int onbin(double *tt, float *x, int m, double b)
 }
 
 /* ------------------------------------------------------------------ BLS çekirdeği */
-typedef struct { double *S, *C; } Tampon;    /* katlanmış kutular + önek toplamları */
+/* Thread'e özel çalışma alanı. Her thread kendi tamponunu kendisi ayırır (ilk dokunma) ve
+ * 64 baytlık hizalama sayesinde iki thread'in tamponu aynı önbellek satırına düşmez. */
+typedef struct { double *S, *C; } Tampon;
+
+static void *hizali(size_t bayt)
+{
+    void *p = aligned_alloc(64, (bayt + 127) / 64 * 64);
+    if (!p) { perror("aligned_alloc"); exit(1); }
+    return p;
+}
+static Tampon tampon_ac(int nkutu)
+{
+    return (Tampon){ hizali((size_t)nkutu * sizeof(double)), hizali((size_t)nkutu * sizeof(double)) };
+}
+static void tampon_kapat(Tampon *t) { free(t->S); free(t->C); }
+
+/* Detrend edilmiş eğri. dt[i] = tt[i] - tt[0]. */
+typedef struct { const double *dt; const float *x; int m; } Egri;
 
 /* Frekans ızgarası: f_k = fmin * (1 + eps)^k, eps = kutu / (2 T). Faz kayması tüm taban
  * boyunca yarım kutuyu geçmez. Her f_k doğrudan k'dan hesaplanır (bağımlılık yok). */
@@ -169,21 +279,21 @@ static int izgara(const Ayar *a, double taban, double *fmin, double *lnadim)
 }
 
 /* Tek periyot için BLS: en iyi güç (s^2 / (r (N - r))), başlangıç kutusu ve süre indeksi. */
-static double bls_periyot(const double *tt, const float *x, int m, double P, const Ayar *a,
+static double bls_periyot(const Egri *g, double P, const Ayar *a,
                           Tampon *tb, int *j_en, int *d_en, double *s_en, double *r_en)
 {
-    const double f = 1.0 / P, nbf = P / a->kutu_gun, t_ref = tt[0];
+    const double *dt = g->dt;
+    const float *x = g->x;
+    const int m = g->m;
+    const double f = 1.0 / P, nbf = P / a->kutu_gun;
     const int nb = (int)ceil(nbf);
     const int kmax = a->kutu_sure[a->nsure - 1];
     double *S = tb->S, *C = tb->C;
     memset(S, 0, (size_t)(nb + kmax + 1) * sizeof(double));
     memset(C, 0, (size_t)(nb + kmax + 1) * sizeof(double));
 
-    /* Katlama: her nokta bir faz kutusuna eklenir.
-     * TODO(OpenMP) [simd]: faz/kutu indeksini ayrı bir döngüde #pragma omp simd ile hesaplayın;
-     * saçılımlı toplama (S[b] += ...) ayrı döngüde kalsın. */
     for (int i = 0; i < m; i++) {
-        double u = (tt[i] - t_ref) * f;
+        double u = dt[i] * f;
         u -= floor(u);
         int b = (int)(u * nbf);
         if (b >= nb) b = nb - 1;
@@ -200,7 +310,6 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
     for (int d = 0; d < a->nsure; d++) {
         int k = a->kutu_sure[d];
         if (k > a->qmax * nb) break;
-        /* TODO(OpenMP) [simd]: bu iç döngü dallanmasız yazılırsa vektörleşir (max indirgemesi). */
         for (int j = 0; j < nb; j++) {
             double s = S[j + k] - S[j], r = C[j + k] - C[j];
             if (s < 0.0 && r >= 3.0 && r < N) {
@@ -247,61 +356,105 @@ static void ozellikler(const double *tt, const float *x, int m, Aday *c)
     free(gor);
 }
 
-/* Tek yıldızın tüm işi: detrend + BLS + aday özellikleri. */
-static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
+/* ------------------------------------------------------------------ iç döngüler */
+/* Periyot döngüsü [Z2]: sr[k] her k için bağımsızdır. */
+typedef struct {
+    const Egri *g; const Ayar *a;
+    double fmin, lnadim, *sr;
+    int nf, nkutu, kopyala;
+} PeriyotIs;
+
+/* Thread'in periyot döngüsündeki özel alanı: kutu tamponları ve eğrinin kopyası. Eğri yalnız
+ * okunur, yani kopya doğruluk için gerekmez; ama her periyotta baştan sona okunduğu için thread'in
+ * kendi ayırdığı bellekte durması ölçümde belirgin kazanç sağlamıştır (bkz. RAPOR.md, bölüm 7). */
+typedef struct { Tampon tb; Egri g; double *kopya; } Calisma;
+
+static void *periyot_ac(const void *arg)
+{
+    const PeriyotIs *p = arg;
+    Calisma *c = malloc(sizeof *c);
+    c->tb = tampon_ac(p->nkutu);
+    c->g = *p->g;
+    c->kopya = NULL;
+    if (p->kopyala) {
+        const size_t m = (size_t)p->g->m;
+        double *dt = c->kopya = hizali(2 * m * sizeof(double));      /* dt, x */
+        c->g.dt = memcpy(dt, p->g->dt, m * sizeof(double));
+        c->g.x = memcpy(dt + m, p->g->x, m * sizeof(float));
+    }
+    return c;
+}
+static void periyot_kapat(void *arg)
+{
+    Calisma *c = arg;
+    tampon_kapat(&c->tb); free(c->kopya); free(c);
+}
+static void periyot_blok(void *arg, int blok, void *ozel)
+{
+    const PeriyotIs *p = arg;
+    Calisma *c = ozel;
+    const int k1 = (blok + 1) * CHUNK < p->nf ? (blok + 1) * CHUNK : p->nf;
+    for (int k = blok * CHUNK; k < k1; k++) {
+        double P = 1.0 / (p->fmin * exp(k * p->lnadim));
+        int j, d; double s, r;
+        p->sr[k] = sqrt(bls_periyot(&c->g, P, p->a, &c->tb, &j, &d, &s, &r));
+    }
+}
+
+/* Spektrum düzeltme medyanları: her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşu. */
+#define MEDYAN_BLOK 64
+typedef struct { const double *sr; double *med; int nf, na; } MedyanIs;
+
+static void medyan_blok(void *arg, int blok, void *ozel)
+{
+    (void)ozel;
+    const MedyanIs *w = arg;
+    double tp[2 * SPEKTRUM_YARIM + 1];             /* yığında: thread'e özel */
+    int q1 = (blok + 1) * MEDYAN_BLOK;
+    for (int q = blok * MEDYAN_BLOK; q < q1 && q < w->na; q++) {
+        int k = q * SPEKTRUM_ADIM;
+        int lo = k - SPEKTRUM_YARIM < 0 ? 0 : k - SPEKTRUM_YARIM;
+        int hi = k + SPEKTRUM_YARIM >= w->nf ? w->nf - 1 : k + SPEKTRUM_YARIM;
+        memcpy(tp, w->sr + lo, (size_t)(hi - lo + 1) * sizeof(double));
+        w->med[q] = secim_d(tp, hi - lo + 1, (hi - lo + 1) / 2);
+    }
+}
+
+/* Tek yıldızın tüm işi: detrend + BLS + aday özellikleri.
+ * kip: periyot döngüsü; kip_yan: detrend ve spektrum medyanları [İ4]. */
+static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Kip kip, Kip kip_yan)
 {
     double *tt = malloc((size_t)y->n * sizeof(double));
     float *x = malloc((size_t)y->n * sizeof(float));
-    int m = detrend(y, a->detrend_gun, tt, x);
+    int m = detrend(y, a->detrend_gun, tt, x, kip_yan);
     if (a->onbin_gun > 0) m = onbin(tt, x, m, a->onbin_gun);
 
     memset(c, 0, sizeof *c);
     c->tic = y->tic; c->sektor = y->sektor; c->n = y->n; c->n_kullanilan = m;
 
-    double taban = tt[m - 1] - tt[0], fmin, lnadim;
-    int nf = izgara(a, taban, &fmin, &lnadim);
-    int kmax = a->kutu_sure[a->nsure - 1];
-    int nbmax = (int)ceil(1.0 / fmin / a->kutu_gun) + 1;
-    double *sr = malloc((size_t)nf * sizeof(double));
+    double *dt = malloc((size_t)m * sizeof(double));
+    for (int i = 0; i < m; i++) dt[i] = tt[i] - tt[0];
+    const Egri g = { dt, x, m };
 
-    /* TODO(OpenMP) [iç paralellik]: periyot döngüsünü paralelleştirin. Tampon her thread'e
-     * özel olmalı (paralel bölgenin içinde ayırın). sr[k] her k için bağımsızdır. */
-    Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double)) };
-    for (int k = 0; k < nf; k++) {
-        double P = 1.0 / (fmin * exp(k * lnadim));
-        int j, d; double s, r;
-        sr[k] = sqrt(bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r));
-    }
+    PeriyotIs p = { .g = &g, .a = a, .kopyala = kip != K_SERI };
+    double taban = tt[m - 1] - tt[0];
+    const int nf = p.nf = izgara(a, taban, &p.fmin, &p.lnadim);
+    p.nkutu = (int)ceil(1.0 / p.fmin / a->kutu_gun) + 1 + a->kutu_sure[a->nsure - 1] + 2;
+    double *sr = p.sr = malloc((size_t)nf * sizeof(double));
+    blok_kos(kip, (nf - 1) / CHUNK + 1, periyot_blok, &p, periyot_ac, periyot_kapat);
 
-    /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
-     * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
-     * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
-     * TODO(OpenMP) [iç paralellik]: q döngüsü bağımsızdır; tampon thread'e özel olmalı. */
     int na = (nf - 1) / SPEKTRUM_ADIM + 1;
     double *med = malloc((size_t)na * sizeof(double));
     double *srd = malloc((size_t)nf * sizeof(double));
-    {
-        double *tp = malloc((2 * SPEKTRUM_YARIM + 1) * sizeof(double));
-        for (int q = 0; q < na; q++) {
-            int k = q * SPEKTRUM_ADIM;
-            int lo = k - SPEKTRUM_YARIM < 0 ? 0 : k - SPEKTRUM_YARIM;
-            int hi = k + SPEKTRUM_YARIM >= nf ? nf - 1 : k + SPEKTRUM_YARIM;
-            memcpy(tp, sr + lo, (size_t)(hi - lo + 1) * sizeof(double));
-            med[q] = secim_d(tp, hi - lo + 1, (hi - lo + 1) / 2);
-        }
-        free(tp);
-    }
+    MedyanIs mi = { sr, med, nf, na };
+    blok_kos(kip_yan, (na - 1) / MEDYAN_BLOK + 1, medyan_blok, &mi, NULL, NULL);
     for (int k = 0; k < nf; k++) {
         int q = k / SPEKTRUM_ADIM;
         double w = (double)(k - q * SPEKTRUM_ADIM) / SPEKTRUM_ADIM;
         srd[k] = sr[k] - (q + 1 < na ? (1.0 - w) * med[q] + w * med[q + 1] : med[q]);
     }
-    free(med);
 
-    /* En iyi periyot = argmax SR (eşitlikte küçük k kazanır) ve SDE için ortalama/std.
-     * TODO(OpenMP) [reduction]: toplamlar reduction(+:...), argmax için kullanıcı tanımlı
-     * reduction (declare reduction) ya da thread-yerel en iyi + birleştirme. */
+    /* TODO(OpenMP) [Z3]: reduction(+) ve declare reduction ile argmax. */
     int k_en = 0;
     double top = 0.0, top2 = 0.0;
     for (int k = 0; k < nf; k++) {
@@ -310,9 +463,11 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     }
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
-    double P = 1.0 / (fmin * exp(k_en * lnadim));
+    double P = 1.0 / (p.fmin * exp(k_en * p.lnadim));
     int j, d; double s, r;
-    bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r);
+    Tampon tb = tampon_ac(p.nkutu);
+    bls_periyot(&g, P, a, &tb, &j, &d, &s, &r);
+    tampon_kapat(&tb);
     if (j < 0) { j = 0; d = 0; }                     /* geçerli kutu yok (çok kısa eğri) */
     int kk = a->kutu_sure[d];
     c->periyot = P;
@@ -323,7 +478,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     c->n_periyot = nf;
     ozellikler(tt, x, m, c);
 
-    free(tb.S); free(tb.C); free(sr); free(srd); free(tt); free(x);
+    free(med); free(sr); free(srd); free(dt); free(tt); free(x);
 }
 
 /* ------------------------------------------------------------------ tüm paket */
@@ -361,14 +516,18 @@ static void hepsini_isle(void *arg)
 #else
     #pragma omp parallel for schedule(guided)
 #endif
-    for (int k = 0; k < m; k++) yildiz_ara(&is->y[k], is->a, &is->c[k]);
+    for (int k = 0; k < m; k++) yildiz_ara(&is->y[k], is->a, &is->c[k], K_SERI, K_SERI);
 
 #elif STRATEJI == DIS_LPT
     Sira *s = lpt_sirala(is);
     #pragma omp parallel for schedule(dynamic, 1)
     for (int q = 0; q < m; q++)
-        yildiz_ara(&is->y[s[q].k], is->a, &is->c[s[q].k]);
+        yildiz_ara(&is->y[s[q].k], is->a, &is->c[s[q].k], K_SERI, K_SERI);
     free(s);
+
+#elif STRATEJI == IC || STRATEJI == IC_DETREND
+    for (int k = 0; k < m; k++)
+        yildiz_ara(&is->y[k], is->a, &is->c[k], K_FOR, STRATEJI == IC ? K_SERI : K_FOR);
 
 #else
 #error "Bilinmeyen STRATEJI"
