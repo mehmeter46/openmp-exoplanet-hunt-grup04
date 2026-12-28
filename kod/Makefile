@@ -5,10 +5,27 @@ CFLAGS  ?= -O3 -march=native -fopenmp -Wall -Wextra
 BENCH   := ../ortak
 PY      ?= python3
 
-all: bls_seri
+all: bls_seri bls_paralel
 
 bls_seri: bls_seri.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
+
+# ---------------------------------------------------------------- paralel sürüm (Grup 04)
+bls_paralel: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
+
+# Karşılaştırılan stratejiler. bls_p_<ad>: seri çekirdekle; bls_p_<ad>_simd: İ1 çekirdeğiyle.
+STRATEJILER := dis_static dis_dinamik dis_guided dis_lpt ic ic_detrend icice gorev
+stratejiler: $(addprefix bls_p_,$(STRATEJILER)) $(addsuffix _simd,$(addprefix bls_p_,$(STRATEJILER)))
+
+bls_p_%_simd: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -I$(BENCH) -DHIZLI=1 -DSTRATEJI=$(shell echo $* | tr a-z A-Z) -DYONTEM_ADI='"$*_simd"' -o $@ $< -lm
+bls_p_%: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -I$(BENCH) -DHIZLI=0 -DSTRATEJI=$(shell echo $* | tr a-z A-Z) -DYONTEM_ADI='"$*"' -o $@ $< -lm
+
+# İ1: hangi döngülerin vektörleştiği
+vektor: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -I$(BENCH) -fopt-info-vec -o /dev/null $< -lm
 
 # ---------------------------------------------------------------- sentetik girdiler
 # Depoya konmaz; her makinede aynı tohumla aynı dosya üretilir.
@@ -37,9 +54,9 @@ dogrula: bls_seri kucuk.lcb
 	$(PY) degerlendir.py --aday kucuk_seri.csv --gercek kucuk_gercek.csv
 
 clean:
-	rm -f bls_seri *.o
+	rm -f bls_seri bls_paralel bls_p_* *.o
 
 temizle: clean
 	rm -f *.lcb *_gercek.csv *_toi.csv *_seri.csv
 
-.PHONY: all veri ref dogrula clean temizle
+.PHONY: all stratejiler vektor veri ref dogrula clean temizle
